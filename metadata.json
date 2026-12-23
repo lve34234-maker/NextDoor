@@ -1,0 +1,6 @@
+{
+  "name": "NextDoor — 단일 파일 포터블 OS",
+  "description": "노트북에 설치 없이 실행되는 단일 파일 미니 PC 컨테이너, 넥스트도어(NextDoor) 운영체제 다운로드 및 실시간 실행 환경.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
