@@ -349,14 +349,52 @@ function renderBrowser(body) {
   body.style.padding = '0';
   body.style.display = 'flex';
   body.style.flexDirection = 'column';
-  body.innerHTML = '<div style="display:flex;gap:6px;padding:8px 10px;border-bottom:1px solid var(--border);background:var(--surface-sub);"><input type="text" id="br-url" value="https://ko.wikipedia.org" style="flex:1;" /><button class="dock-btn primary" id="br-go">이동</button></div><iframe id="br-frame" src="https://ko.wikipedia.org" sandbox="allow-scripts allow-same-origin allow-forms" style="flex:1;border:0;width:100%;background:#fff;"></iframe>';
+  body.innerHTML =
+    '<div style="display:flex;gap:6px;padding:8px 10px;border-bottom:1px solid var(--border);background:var(--surface-sub);">' +
+      '<input type="text" id="br-url" placeholder="검색어 또는 주소 입력 (예: AI, react, https://...)" style="flex:1;" />' +
+      '<button class="dock-btn primary" id="br-go">검색·이동</button>' +
+    '</div>' +
+    '<div id="br-out" style="flex:1;overflow:auto;padding:12px;font-size:12px;">' +
+      '<div style="color:var(--muted);padding:24px 0;text-align:center;">웹·뉴스, GitHub, 위키백과를 한 번에 검색하거나 웹 주소를 입력하세요.</div>' +
+    '</div>';
   const urlInp = body.querySelector('#br-url');
-  const frame = body.querySelector('#br-frame');
-  const go = () => {
-    let v = urlInp.value.trim();
-    if (!v.startsWith('http://') && !v.startsWith('https://')) v = 'https://' + v;
-    urlInp.value = v;
-    frame.src = v;
+  const out = body.querySelector('#br-out');
+  const go = async () => {
+    const q = urlInp.value.trim();
+    if (!q) return;
+    if (/^https?:\\/\\//i.test(q) || (/^[a-zA-Z0-9-]+\\.[a-zA-Z]{2,}/.test(q) && q.indexOf(' ') < 0)) {
+      const target = /^https?:\\/\\//i.test(q) ? q : 'https://' + q;
+      out.innerHTML = '<iframe src="' + esc(target) + '" sandbox="allow-scripts allow-same-origin allow-forms" style="width:100%;height:360px;border:0;background:#fff;"></iframe>';
+      return;
+    }
+    out.innerHTML = '<div style="color:var(--muted);padding:16px 0;text-align:center;">“' + esc(q) + '” 실시간 통합 검색 중...</div>';
+    const [hnRes, wikiRes, ghRes] = await Promise.allSettled([
+      fetch('https://hn.algolia.com/api/v1/search?query=' + encodeURIComponent(q) + '&tags=story&hitsPerPage=6').then((r) => r.json()),
+      fetch('https://ko.wikipedia.org/w/api.php?action=query&list=search&srsearch=' + encodeURIComponent(q) + '&srlimit=4&format=json&origin=*').then((r) => r.json()),
+      fetch('https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=4').then((r) => r.json()),
+    ]);
+    const items = [];
+    if (hnRes.status === 'fulfilled' && hnRes.value && hnRes.value.hits) {
+      hnRes.value.hits.forEach((h) => { if (h.title && h.url) items.push({ src: '웹·뉴스', title: h.title, url: h.url, desc: h.url }); });
+    }
+    if (wikiRes.status === 'fulfilled' && wikiRes.value && wikiRes.value.query && wikiRes.value.query.search) {
+      wikiRes.value.query.search.forEach((w) => {
+        const u = 'https://ko.wikipedia.org/wiki/' + encodeURIComponent(w.title.replace(/ /g, '_'));
+        items.push({ src: '위키백과', title: w.title, url: u, desc: String(w.snippet || '').replace(/<[^>]*>/g, '') });
+      });
+    }
+    if (ghRes.status === 'fulfilled' && ghRes.value && ghRes.value.items) {
+      ghRes.value.items.forEach((g) => { items.push({ src: 'GitHub', title: g.full_name, url: g.html_url, desc: g.description || '' }); });
+    }
+    const extLinks =
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:11px;">' +
+      '<a href="https://www.google.com/search?q=' + encodeURIComponent(q) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">Google 검색 ↗</a>' +
+      '<a href="https://search.naver.com/search.naver?query=' + encodeURIComponent(q) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">Naver 검색 ↗</a>' +
+      '<a href="https://www.youtube.com/results?search_query=' + encodeURIComponent(q) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">YouTube 검색 ↗</a>' +
+      '</div>';
+    out.innerHTML = extLinks + (items.length
+      ? items.map((it) => '<div style="padding:10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"><div style="font-size:10px;color:var(--muted);">' + esc(it.src) + '</div><a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--accent);text-decoration:none;">' + esc(it.title) + '</a><div style="font-size:11px;color:var(--muted);margin-top:3px;">' + esc(it.desc) + '</div></div>').join('')
+      : '<div style="color:var(--muted);">내장 검색 결과가 없습니다. 위 외부 검색 링크를 이용해 주세요.</div>');
   };
   body.querySelector('#br-go').onclick = go;
   urlInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
@@ -558,4 +596,78 @@ export function triggerFileDownload(filename: string, content: string, mimeType:
   anchor.click();
   anchor.remove();
   URL.revokeObjectURL(url);
+}
+
+export interface WsbOptions {
+  networking: boolean;
+  vGpu: boolean;
+  audioInput: boolean;
+  videoInput: boolean;
+  clipboard: boolean;
+  protectedClient: boolean;
+  mappedHostFolder: string;
+  readOnlyFolder: boolean;
+  startupCommand: string;
+}
+
+export const DEFAULT_WSB_OPTIONS: WsbOptions = {
+  networking: true,
+  vGpu: true,
+  audioInput: false,
+  videoInput: false,
+  clipboard: true,
+  protectedClient: true,
+  mappedHostFolder: '',
+  readOnlyFolder: true,
+  startupCommand: 'cmd.exe /c start "" https://www.google.com',
+};
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Generates a valid Microsoft Windows Sandbox (.wsb) XML configuration file.
+ * Double-clicking on Windows 10/11 Pro/Enterprise boots a real disposable isolated Windows PC
+ * that executes real .exe/.msi binaries and wipes all changes automatically on close.
+ */
+export function buildWindowsSandboxWsb(config: ContainerConfig, options: WsbOptions): string {
+  const memoryMb = config.memoryGb * 1024;
+  const trimmedFolder = options.mappedHostFolder.trim();
+  const trimmedCmd = options.startupCommand.trim();
+
+  const mappedBlock = trimmedFolder
+    ? `
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>${escapeXml(trimmedFolder)}</HostFolder>
+      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\NextDoorShare</SandboxFolder>
+      <ReadOnly>${options.readOnlyFolder ? 'true' : 'false'}</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>`
+    : '';
+
+  const logonBlock = trimmedCmd
+    ? `
+  <LogonCommand>
+    <Command>${escapeXml(trimmedCmd)}</Command>
+  </LogonCommand>`
+    : '';
+
+  return `<Configuration>
+  <VGpu>${options.vGpu ? 'Default' : 'Disable'}</VGpu>
+  <Networking>${options.networking ? 'Default' : 'Disable'}</Networking>
+  <AudioInput>${options.audioInput ? 'Enable' : 'Disable'}</AudioInput>
+  <VideoInput>${options.videoInput ? 'Enable' : 'Disable'}</VideoInput>
+  <ProtectedClient>${options.protectedClient ? 'Enable' : 'Disable'}</ProtectedClient>
+  <PrinterRedirection>Disable</PrinterRedirection>
+  <ClipboardRedirection>${options.clipboard ? 'Default' : 'Disable'}</ClipboardRedirection>
+  <MemoryInMB>${memoryMb}</MemoryInMB>${mappedBlock}${logonBlock}
+</Configuration>
+`;
 }

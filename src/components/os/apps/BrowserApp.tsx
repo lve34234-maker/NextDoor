@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,8 +11,16 @@ import {
   Globe,
   ExternalLink,
   ShieldCheck,
+  Search,
+  Loader2,
 } from 'lucide-react';
 import { AppId } from '../../../types/nextdoor';
+import {
+  EXTERNAL_SEARCH_ENGINES,
+  SearchCategory,
+  UnifiedSearchResponse,
+  runUnifiedWebSearch,
+} from '../../../utils/webSearch';
 
 interface BrowserTab {
   id: string;
@@ -26,7 +34,6 @@ interface BookmarkItem {
   title: string;
   url: string;
   category: string;
-  internal?: boolean;
 }
 
 interface BrowserAppProps {
@@ -37,17 +44,17 @@ interface BrowserAppProps {
 }
 
 const DEFAULT_BOOKMARKS: BookmarkItem[] = [
-  { title: 'NextDoor 홈', url: 'nextdoor://home', category: '내장', internal: true },
-  { title: 'Wikipedia', url: 'https://ko.wikipedia.org', category: '백과', internal: false },
-  { title: 'OpenStreetMap', url: 'https://www.openstreetmap.org/export/embed.html', category: '지도', internal: false },
-  { title: 'MDN Web Docs', url: 'https://developer.mozilla.org/ko/', category: '개발', internal: false },
-  { title: 'Google', url: 'https://www.google.com', category: '검색', internal: false },
-  { title: 'YouTube', url: 'https://www.youtube.com', category: '영상', internal: false },
-  { title: 'GitHub', url: 'https://github.com', category: '코드', internal: false },
-  { title: '만능 파일 뷰어', url: 'nextdoor://viewer', category: '내장', internal: true },
+  { title: 'NextDoor 홈', url: 'nextdoor://home', category: '홈' },
+  { title: 'AI 뉴스 검색', url: 'nextdoor://search?q=AI', category: '실시간' },
+  { title: '오픈소스 검색', url: 'nextdoor://search?q=react', category: '코드' },
+  { title: '우주 이미지', url: 'nextdoor://search?q=galaxy&tab=images', category: '이미지' },
+  { title: 'Wikipedia', url: 'https://ko.wikipedia.org', category: '백과' },
+  { title: 'OpenStreetMap', url: 'https://www.openstreetmap.org/export/embed.html', category: '지도' },
+  { title: 'MDN Web Docs', url: 'https://developer.mozilla.org/ko/', category: '개발' },
+  { title: '만능 파일 뷰어', url: 'nextdoor://viewer', category: '내장' },
 ];
 
-const BLOCKED_IFRAME_HOSTS = ['google.com', 'youtube.com', 'github.com', 'naver.com', 'daum.net'];
+const BLOCKED_IFRAME_HOSTS = ['google.com', 'youtube.com', 'github.com', 'naver.com', 'daum.net', 'stackoverflow.com'];
 
 function normalizeUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -55,19 +62,33 @@ function normalizeUrl(raw: string): string {
   if (trimmed.startsWith('nextdoor://') || trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
     return trimmed;
   }
-  if (/^[a-zA-Z0-9-]+\.[a-zA-Z]{2,}/.test(trimmed) && !trimmed.includes(' ')) {
+  if (/^[a-zA-Z0-9-]+\.[a-zA-Z]{2,}(\/\S*)?$/.test(trimmed) && !trimmed.includes(' ')) {
     return `https://${trimmed}`;
   }
   return `nextdoor://search?q=${encodeURIComponent(trimmed)}`;
 }
 
+function parseSearchUrl(url: string): { query: string; tab: SearchCategory } | null {
+  if (!url.startsWith('nextdoor://search')) return null;
+  try {
+    const u = new URL(url.replace('nextdoor://', 'https://nd.local/'));
+    const query = u.searchParams.get('q') || '';
+    const rawTab = (u.searchParams.get('tab') || 'all') as SearchCategory;
+    const validTab: SearchCategory = ['all', 'web', 'images', 'code', 'wiki'].includes(rawTab)
+      ? rawTab
+      : 'all';
+    return { query, tab: validTab };
+  } catch {
+    return null;
+  }
+}
+
 function getTabTitle(url: string): string {
   if (url === 'nextdoor://home') return '새 탭';
-  if (url === 'nextdoor://viewer') return '만능 뷰어 안내';
-  if (url === 'nextdoor://privacy') return 'RAM 격리 보호';
-  if (url.startsWith('nextdoor://search?q=')) {
-    const q = decodeURIComponent(url.replace('nextdoor://search?q=', ''));
-    return `검색: ${q}`;
+  if (url === 'nextdoor://viewer') return '만능 뷰어';
+  const parsed = parseSearchUrl(url);
+  if (parsed) {
+    return parsed.query ? `${parsed.query} - 검색` : '통합 검색';
   }
   try {
     return new URL(url).hostname.replace(/^www\./, '');
@@ -93,14 +114,48 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
   ]);
   const [activeTabId, setActiveTabId] = useState('tab-1');
   const [addressInput, setAddressInput] = useState('nextdoor://home');
+  const [homeQuery, setHomeQuery] = useState('');
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(DEFAULT_BOOKMARKS);
   const [reloadKey, setReloadKey] = useState(0);
   const [dlToast, setDlToast] = useState<string | null>(null);
+
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchData, setSearchData] = useState<UnifiedSearchResponse | null>(null);
+  const [searchTab, setSearchTab] = useState<SearchCategory>('all');
+  const [searchCache, setSearchCache] = useState<Record<string, UnifiedSearchResponse>>({});
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || tabs[0],
     [tabs, activeTabId]
   );
+
+  const activeSearch = useMemo(() => parseSearchUrl(activeTab.url), [activeTab.url]);
+
+  useEffect(() => {
+    if (!activeSearch?.query) return;
+    setSearchTab(activeSearch.tab);
+    const key = activeSearch.query.toLowerCase();
+    if (searchCache[key] && reloadKey === 0) {
+      setSearchData(searchCache[key]);
+      setSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchLoading(true);
+    runUnifiedWebSearch(activeSearch.query)
+      .then((res) => {
+        if (cancelled) return;
+        setSearchData(res);
+        setSearchCache((prev) => ({ ...prev, [key]: res }));
+      })
+      .finally(() => {
+        if (!cancelled) setSearchLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSearch?.query, reloadKey]);
 
   const navigate = (rawUrl: string, tabId = activeTab.id) => {
     const nextUrl = normalizeUrl(rawUrl);
@@ -109,6 +164,7 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
       return;
     }
     setAddressInput(nextUrl);
+    setReloadKey(0);
     setTabs((prev) =>
       prev.map((t) => {
         if (t.id !== tabId) return t;
@@ -133,14 +189,10 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
 
   const addTab = () => {
     const id = `tab-${Date.now()}`;
-    const newTab: BrowserTab = {
-      id,
-      title: '새 탭',
-      url: 'nextdoor://home',
-      history: ['nextdoor://home'],
-      historyIdx: 0,
-    };
-    setTabs((prev) => [...prev, newTab]);
+    setTabs((prev) => [
+      ...prev,
+      { id, title: '새 탭', url: 'nextdoor://home', history: ['nextdoor://home'], historyIdx: 0 },
+    ]);
     setActiveTabId(id);
     setAddressInput('nextdoor://home');
   };
@@ -202,11 +254,23 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
 
   const handleSavePageInternal = () => {
     const safeName = `${activeTab.title.replace(/[^a-zA-Z0-9가-힣-_]/g, '_') || 'page'}.html`;
-    const content = `<!-- NextDoor Chrome 내부 RAM 저장본 -->\n<!-- URL: ${activeTab.url} -->\n<!-- 저장 모드: ${storageMode} -->\n<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>${activeTab.title}</title></head><body><h1>${activeTab.title}</h1><p>원본 주소: ${activeTab.url}</p><p>저장 시각: ${new Date().toLocaleString('ko-KR')}</p></body></html>`;
+    const bodyText = searchData && activeSearch?.query
+      ? searchData.results.map((r) => `<li><a href="${r.url}">${r.title}</a> — ${r.snippet}</li>`).join('\n')
+      : `<p>원본 주소: ${activeTab.url}</p>`;
+    const content = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>${activeTab.title}</title></head><body><h1>${activeTab.title}</h1><ul>${bodyText}</ul><p>저장 모드: ${storageMode} (Windows 디스크 0B)</p></body></html>`;
     onSaveInternalDownload(safeName, content);
     setDlToast(`내부 /Downloads/${safeName} 저장됨 (Windows 용량 0B)`);
     setTimeout(() => setDlToast(null), 2600);
   };
+
+  const filteredResults = useMemo(() => {
+    if (!searchData) return [];
+    if (searchTab === 'all') return searchData.results;
+    if (searchTab === 'web') return searchData.results.filter((r) => r.source === '웹·뉴스');
+    if (searchTab === 'code') return searchData.results.filter((r) => r.source === 'GitHub' || r.source === 'StackOverflow');
+    if (searchTab === 'wiki') return searchData.results.filter((r) => r.source === '위키백과(KO)' || r.source === 'Wikipedia(EN)');
+    return [];
+  }, [searchData, searchTab]);
 
   const isBookmarked = bookmarks.some((b) => b.url === activeTab.url);
   const isExternal = activeTab.url.startsWith('http://') || activeTab.url.startsWith('https://');
@@ -220,7 +284,7 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
 
   return (
     <div className="flex h-full flex-col">
-      {/* Chrome-style Tab Strip */}
+      {/* Tab Strip */}
       <div className={`flex items-end gap-1 overflow-x-auto border-b px-2 pt-1.5 ${tabBarBg} ${borderCls}`}>
         {tabs.map((tab) => {
           const active = tab.id === activeTabId;
@@ -228,7 +292,7 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
             <div
               key={tab.id}
               onClick={() => selectTab(tab.id)}
-              className={`group flex h-8 max-w-[180px] min-w-[100px] flex-1 cursor-pointer items-center justify-between gap-2 rounded-t-lg px-2.5 text-xs transition ${
+              className={`group flex h-8 max-w-[190px] min-w-[100px] flex-1 cursor-pointer items-center justify-between gap-2 rounded-t-lg px-2.5 text-xs transition ${
                 active
                   ? dark
                     ? 'bg-[#1A2230] text-white'
@@ -268,7 +332,7 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
         </button>
       </div>
 
-      {/* Omnibox Toolbar */}
+      {/* Address Bar Toolbar */}
       <div className={`flex items-center gap-1.5 border-b px-2.5 py-2 ${toolbarBg} ${borderCls}`}>
         <button
           type="button"
@@ -324,7 +388,7 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
               type="text"
               value={addressInput}
               onChange={(e) => setAddressInput(e.target.value)}
-              placeholder="주소 입력 또는 검색..."
+              placeholder="검색어 또는 주소 입력..."
               className="w-full bg-transparent outline-none"
             />
             <button
@@ -341,7 +405,6 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
         <button
           type="button"
           onClick={handleSavePageInternal}
-          title="Windows 용량 영향 없이 내부 /Downloads(RAM)에 저장"
           className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium whitespace-nowrap transition ${
             dark
               ? 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/10'
@@ -375,40 +438,67 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
         </div>
       )}
 
-      {/* Viewport */}
+      {/* Content Area */}
       <div className={`relative flex-1 overflow-auto ${dark ? 'bg-[#121824]' : 'bg-[#F8FAFC]'}`}>
+        {/* New Tab Page */}
         {activeTab.url === 'nextdoor://home' && (
-          <div className="mx-auto flex max-w-xl flex-col items-center px-6 py-12 text-center">
+          <div className="mx-auto flex max-w-xl flex-col items-center px-6 py-10 text-center">
             <div className="font-display text-3xl font-bold tracking-tight">
               NextDoor <span className="text-[#1D4ED8]">Chrome</span>
             </div>
             <p className={`mt-2 text-xs ${mutedCls}`}>
-              컨테이너 내부 격리 브라우저 ·{' '}
-              {storageMode === 'ram-only'
-                ? '모든 다운로드가 RAM(/Downloads)에만 머물러 Windows 용량을 쓰지 않습니다.'
-                : '고정 컨테이너 내부에만 기록됩니다.'}
+              웹·뉴스 · 이미지 · GitHub · StackOverflow · 위키백과 실시간 통합 검색
             </p>
 
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                navigate(addressInput === 'nextdoor://home' ? '' : addressInput);
+                if (homeQuery.trim()) navigate(homeQuery);
               }}
-              className="mt-6 w-full"
+              className="mt-6 flex w-full items-center gap-2"
             >
-              <input
-                type="text"
-                placeholder="웹사이트 주소(예: ko.wikipedia.org) 또는 검색어 입력"
-                onChange={(e) => setAddressInput(e.target.value)}
-                className={`h-11 w-full rounded-full border px-5 text-sm outline-none transition focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15 ${
+              <div
+                className={`flex h-11 flex-1 items-center gap-2.5 rounded-full border px-4 ${
                   dark
-                    ? 'border-white/15 bg-[#1A2230] text-white placeholder:text-slate-500'
-                    : 'border-[#D4DAE4] bg-white text-[#0F141C] placeholder:text-slate-400 shadow-xs'
+                    ? 'border-white/15 bg-[#1A2230] text-white'
+                    : 'border-[#D4DAE4] bg-white text-[#0F141C] shadow-xs'
                 }`}
-              />
+              >
+                <Search className="h-4 w-4 shrink-0 text-[#1D4ED8]" />
+                <input
+                  type="text"
+                  value={homeQuery}
+                  onChange={(e) => setHomeQuery(e.target.value)}
+                  placeholder="무엇이든 검색하거나 웹 주소를 입력하세요"
+                  className="w-full bg-transparent text-sm outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                className="h-11 shrink-0 rounded-full bg-[#1D4ED8] px-5 text-xs font-semibold text-white whitespace-nowrap hover:bg-[#1E40AF]"
+              >
+                검색
+              </button>
             </form>
 
-            <div className="mt-8 grid w-full grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {/* Quick External Engines */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px]">
+              <span className={mutedCls}>외부 엔진 바로가기:</span>
+              {EXTERNAL_SEARCH_ENGINES.map((eng) => (
+                <a
+                  key={eng.id}
+                  href={eng.buildUrl(homeQuery.trim() || 'NextDoor')}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-0.5 font-medium text-[#1D4ED8] hover:underline"
+                >
+                  {eng.label}
+                  <ExternalLink className="h-2.5 w-2.5" />
+                </a>
+              ))}
+            </div>
+
+            <div className="mt-7 grid w-full grid-cols-2 gap-2.5 sm:grid-cols-4">
               {bookmarks.slice(0, 8).map((bm) => (
                 <button
                   key={bm.url}
@@ -420,10 +510,10 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
                       : 'border-[#E2E6EC] bg-white hover:border-[#1D4ED8]/40'
                   }`}
                 >
-                  <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#1D4ED8]/10 font-semibold text-[#1D4ED8]">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#1D4ED8]/10 font-semibold text-[#1D4ED8]">
                     {bm.title.slice(0, 1)}
                   </div>
-                  <span className="truncate w-full font-medium">{bm.title}</span>
+                  <span className="w-full truncate font-medium">{bm.title}</span>
                   <span className={`text-[10px] ${mutedCls}`}>{bm.category}</span>
                 </button>
               ))}
@@ -431,74 +521,206 @@ export const BrowserApp: React.FC<BrowserAppProps> = ({
           </div>
         )}
 
-        {activeTab.url.startsWith('nextdoor://search?q=') && (
-          <div className="mx-auto max-w-xl p-6 text-xs">
-            <h3 className="text-base font-bold">
-              “{decodeURIComponent(activeTab.url.replace('nextdoor://search?q=', ''))}” 빠른 이동
-            </h3>
-            <p className={`mt-1 ${mutedCls}`}>
-              컨테이너 내장 브라우저에서는 외부 검색 엔진이 iframe 삽입을 제한하는 경우가 있어, 즉시 열 수 있는 경로를 제공합니다.
-            </p>
-            <div className="mt-4 space-y-2">
-              <button
-                type="button"
-                onClick={() =>
-                  navigate(
-                    `https://ko.wikipedia.org/wiki/${encodeURIComponent(
-                      decodeURIComponent(activeTab.url.replace('nextdoor://search?q=', ''))
-                    )}`
-                  )
-                }
-                className={`flex w-full items-center justify-between rounded-lg border p-3 text-left transition ${borderCls} ${
-                  dark ? 'bg-white/[0.04] hover:bg-white/10' : 'bg-white hover:bg-[#F1F5F9]'
-                }`}
-              >
-                <div>
-                  <div className="font-semibold">한국어 위키백과에서 바로 보기</div>
-                  <div className={`text-[11px] ${mutedCls}`}>ko.wikipedia.org</div>
-                </div>
-                <ExternalLink className="h-4 w-4 text-[#1D4ED8]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onLaunchApp('store')}
-                className={`flex w-full items-center justify-between rounded-lg border p-3 text-left transition ${borderCls} ${
-                  dark ? 'bg-white/[0.04] hover:bg-white/10' : 'bg-white hover:bg-[#F1F5F9]'
-                }`}
-              >
-                <div>
-                  <div className="font-semibold">NextDoor 앱 스토어에서 도구 찾기</div>
-                  <div className={`text-[11px] ${mutedCls}`}>컨테이너 내부 RAM 설치 (0B 디스크)</div>
-                </div>
-                <ArrowRight className="h-4 w-4 text-[#1D4ED8]" />
-              </button>
+        {/* Unified Multi-Source Live Search Results */}
+        {activeSearch && (
+          <div className="mx-auto max-w-3xl px-5 py-4 text-xs">
+            {/* Search tabs + external engine bar */}
+            <div className={`flex flex-wrap items-center justify-between gap-2 border-b pb-2.5 ${borderCls}`}>
+              <div className="flex items-center gap-1 overflow-x-auto">
+                {(
+                  [
+                    ['all', '전체'],
+                    ['web', '웹·뉴스'],
+                    ['images', '이미지'],
+                    ['code', '개발·코드'],
+                    ['wiki', '백과'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSearchTab(id)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                      searchTab === id
+                        ? 'bg-[#1D4ED8] text-white'
+                        : dark
+                        ? 'text-slate-300 hover:bg-white/10'
+                        : 'text-[#525D6D] hover:bg-[#E9EEF5]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2 text-[11px]">
+                {EXTERNAL_SEARCH_ENGINES.slice(0, 3).map((eng) => (
+                  <a
+                    key={eng.id}
+                    href={eng.buildUrl(activeSearch.query)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 font-medium text-[#1D4ED8] whitespace-nowrap hover:underline"
+                  >
+                    {eng.label}
+                    <ExternalLink className="h-2.5 w-2.5" />
+                  </a>
+                ))}
+              </div>
             </div>
+
+            {searchLoading ? (
+              <div className={`flex items-center justify-center gap-2 py-16 text-sm ${mutedCls}`}>
+                <Loader2 className="h-4 w-4 animate-spin text-[#1D4ED8]" />
+                “{activeSearch.query}” 실시간 통합 검색 중...
+              </div>
+            ) : searchTab === 'images' ? (
+              <div className="mt-4">
+                {!searchData?.images.length ? (
+                  <div className={`py-10 text-center ${mutedCls}`}>
+                    이미지 결과가 없습니다. 다른 검색어를 입력하거나 Google·Naver로 이동하세요.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                    {searchData.images.map((img) => (
+                      <a
+                        key={img.id}
+                        href={img.pageUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={`overflow-hidden rounded-xl border transition hover:border-[#1D4ED8] ${borderCls} ${
+                          dark ? 'bg-[#1A2230]' : 'bg-white'
+                        }`}
+                      >
+                        <div className="aspect-[4/3] w-full overflow-hidden bg-slate-200 dark:bg-slate-800">
+                          <img
+                            src={img.thumbUrl}
+                            alt={img.title}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                        <div className="truncate px-2.5 py-2 text-[11px] font-medium">
+                          {img.title}
+                        </div>
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="mt-4 space-y-3">
+                <div className={`flex items-center justify-between text-[11px] ${mutedCls}`}>
+                  <span className="tabular-nums">
+                    “{activeSearch.query}” 검색 결과 {filteredResults.length}건
+                  </span>
+                  {searchData?.failedSources.length ? (
+                    <span>일부 소스 응답 지연: {searchData.failedSources.join(', ')}</span>
+                  ) : null}
+                </div>
+
+                {filteredResults.length === 0 ? (
+                  <div className={`rounded-xl border p-6 text-center ${borderCls} ${dark ? 'bg-[#1A2230]' : 'bg-white'}`}>
+                    <p className="font-medium">내장 검색 소스에 일치하는 결과가 없습니다.</p>
+                    <div className="mt-3 flex flex-wrap justify-center gap-2">
+                      {EXTERNAL_SEARCH_ENGINES.map((eng) => (
+                        <a
+                          key={eng.id}
+                          href={eng.buildUrl(activeSearch.query)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#1D4ED8] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#1E40AF]"
+                        >
+                          {eng.label}에서 검색
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  filteredResults.map((res) => (
+                    <article
+                      key={res.id}
+                      className={`rounded-xl border p-3.5 transition ${borderCls} ${
+                        dark ? 'bg-[#1A2230] hover:border-white/25' : 'bg-white hover:border-[#CBD5E1]'
+                      }`}
+                    >
+                      <div className={`flex items-center gap-2 text-[11px] ${mutedCls}`}>
+                        <span>{res.source}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate font-mono">{res.domain}</span>
+                        {res.meta && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{res.meta}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-start justify-between gap-3">
+                        <a
+                          href={res.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-sm font-semibold text-[#1D4ED8] hover:underline dark:text-[#60A5FA]"
+                        >
+                          {res.title}
+                        </a>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {res.embeddable && (
+                            <button
+                              type="button"
+                              onClick={() => navigate(res.url)}
+                              className={`rounded border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap ${borderCls} hover:bg-slate-500/10`}
+                            >
+                              창 안에서 열기
+                            </button>
+                          )}
+                          <a
+                            href={res.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label="새 탭에서 열기"
+                            className={`inline-flex h-6 w-6 items-center justify-center rounded border ${borderCls} hover:bg-slate-500/10`}
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </div>
+                      <p className={`mt-1.5 text-xs leading-relaxed ${mutedCls}`}>{res.snippet}</p>
+                    </article>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        {isExternal && (
+        {/* Direct External Website Iframe */}
+        {isExternal && !activeSearch && (
           <div className="flex h-full flex-col">
             {isLikelyBlocked ? (
               <div className="mx-auto my-auto flex max-w-md flex-col items-center gap-3 p-6 text-center text-xs">
                 <Globe className="h-8 w-8 text-[#1D4ED8]" />
                 <h3 className="text-base font-bold">{activeTab.title} 보안 정책 안내</h3>
                 <p className={`leading-relaxed ${mutedCls}`}>
-                  이 사이트는 보안 헤더(X-Frame-Options)로 인해 OS 창 내부 iframe 삽입을 차단합니다. 대신 위키백과·MDN·OpenStreetMap 같은 임베드 허용 사이트를 브라우저 안에서 바로 탐색하거나, 현재 항목을 내부 `/Downloads`(RAM)에 저장할 수 있습니다.
+                  이 사이트는 보안 헤더로 창 내부 iframe 표시를 차단합니다. 위 주소창에 검색어를 입력하면 실시간 통합 검색(웹·뉴스·이미지·GitHub·StackOverflow·백과) 결과를 바로 볼 수 있고, 아래 버튼으로 원본 사이트도 즉시 열 수 있습니다.
                 </p>
                 <div className="mt-2 flex flex-wrap justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => navigate('https://ko.wikipedia.org')}
-                    className="rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1E40AF]"
+                  <a
+                    href={activeTab.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#1D4ED8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1E40AF]"
                   >
-                    위키백과 열기
-                  </button>
+                    새 탭에서 열기
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
                   <button
                     type="button"
-                    onClick={() => navigate('https://www.openstreetmap.org/export/embed.html')}
+                    onClick={() => navigate('nextdoor://home')}
                     className={`rounded-lg border px-4 py-2 text-xs font-medium ${borderCls}`}
                   >
-                    지도 열기
+                    통합 검색 홈
                   </button>
                 </div>
               </div>

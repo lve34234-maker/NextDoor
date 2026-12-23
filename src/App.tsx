@@ -20,8 +20,10 @@ import {
   createInitialFiles,
 } from './data/defaults';
 import {
+  WsbOptions,
   buildExePackagingSpec,
   buildStandaloneHtmlContainer,
+  buildWindowsSandboxWsb,
   triggerFileDownload,
 } from './utils/portableBuilder';
 import { NextDoorOS } from './components/os/NextDoorOS';
@@ -190,6 +192,12 @@ export default function App() {
     const safeName = config.pcName.trim().replace(/[^a-zA-Z0-9가-힣-_]/g, '') || 'NextDoor-PC';
     const html = buildStandaloneHtmlContainer(config, files);
     triggerFileDownload(`${safeName}.html`, html, 'text/html;charset=utf-8');
+  };
+
+  const handleDownloadWsb = (options: WsbOptions) => {
+    const safeName = config.pcName.trim().replace(/[^a-zA-Z0-9가-힣-_]/g, '') || 'NextDoor-PC';
+    const wsb = buildWindowsSandboxWsb(config, options);
+    triggerFileDownload(`${safeName}-Sandbox.wsb`, wsb, 'application/xml;charset=utf-8');
   };
 
   const handleDownloadSpec = () => {
@@ -452,6 +460,7 @@ export default function App() {
           config={config}
           onUpdateConfig={setConfig}
           onDownloadPortable={handleDownloadPortable}
+          onDownloadWsb={handleDownloadWsb}
           onDownloadSpec={handleDownloadSpec}
           onLaunchOS={() => setOsRunning(true)}
         />

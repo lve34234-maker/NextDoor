@@ -18,6 +18,15 @@ export interface ZipEntryInfo {
   uncompressedSize: number;
 }
 
+export interface PeHeaderInfo {
+  architecture: string;
+  peFormat: string;
+  subsystem: string;
+  sectionCount: number;
+  compiledAt: string;
+  isDll: boolean;
+}
+
 export interface FileInspectionResult {
   name: string;
   ext: string;
@@ -32,6 +41,7 @@ export interface FileInspectionResult {
   objectUrl?: string;
   hexPreview?: string;
   zipEntries?: ZipEntryInfo[];
+  peInfo?: PeHeaderInfo;
   compatibilityNote: string;
 }
 
@@ -221,9 +231,54 @@ function isMostlyText(bytes: Uint8Array): boolean {
   return controlCount / sampleLen < 0.05;
 }
 
+function parsePeHeader(buffer: ArrayBuffer): PeHeaderInfo | undefined {
+  if (buffer.byteLength < 64) return undefined;
+  const view = new DataView(buffer);
+  if (view.getUint16(0, true) !== 0x5a4d) return undefined; // 'MZ'
+  const peOffset = view.getUint32(0x3c, true);
+  if (peOffset + 24 > buffer.byteLength) return undefined;
+  if (view.getUint32(peOffset, true) !== 0x00004550) return undefined; // 'PE\0\0'
+
+  const machine = view.getUint16(peOffset + 4, true);
+  const sectionCount = view.getUint16(peOffset + 6, true);
+  const timestamp = view.getUint32(peOffset + 8, true);
+  const optHeaderSize = view.getUint16(peOffset + 20, true);
+  const characteristics = view.getUint16(peOffset + 22, true);
+  const isDll = (characteristics & 0x2000) !== 0;
+
+  let architecture = `0x${machine.toString(16).toUpperCase()}`;
+  if (machine === 0x8664) architecture = 'x64 (64-bit AMD64)';
+  else if (machine === 0x014c) architecture = 'x86 (32-bit i386)';
+  else if (machine === 0xaa64) architecture = 'ARM64';
+  else if (machine === 0x01c4) architecture = 'ARM Thumb-2';
+
+  const optOffset = peOffset + 24;
+  let peFormat = 'PE';
+  let subsystem = '알 수 없음';
+  if (optHeaderSize >= 2 && optOffset + 2 <= buffer.byteLength) {
+    const magic = view.getUint16(optOffset, true);
+    if (magic === 0x20b) peFormat = 'PE32+ (64-bit)';
+    else if (magic === 0x10b) peFormat = 'PE32 (32-bit)';
+  }
+  if (optHeaderSize >= 70 && optOffset + 70 <= buffer.byteLength) {
+    const sub = view.getUint16(optOffset + 68, true);
+    if (sub === 2) subsystem = 'Windows GUI (창 앱)';
+    else if (sub === 3) subsystem = 'Windows Console (CLI)';
+    else if (sub === 1) subsystem = 'Native 드라이버/시스템';
+    else subsystem = `Subsystem #${sub}`;
+  }
+
+  const compiledAt =
+    timestamp > 0
+      ? new Date(timestamp * 1000).toLocaleDateString('ko-KR')
+      : '정보 없음';
+
+  return { architecture, peFormat, subsystem, sectionCount, compiledAt, isDll };
+}
+
 export async function inspectRealFile(file: File): Promise<FileInspectionResult> {
   const ext = getExt(file.name);
-  const headBuf = await file.slice(0, 512).arrayBuffer();
+  const headBuf = await file.slice(0, 4096).arrayBuffer();
   const headBytes = new Uint8Array(headBuf);
   const magicHex = Array.from(headBytes.slice(0, 8))
     .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
@@ -274,12 +329,17 @@ export async function inspectRealFile(file: File): Promise<FileInspectionResult>
       ? `압축 파일 내부 ${result.zipEntries.length}개 항목을 컨테이너 안에서 바로 읽었습니다.`
       : '아카이브 헤더와 바이너리 구조를 컨테이너 안에서 안전하게 확인했습니다.';
   } else if (category === 'executable') {
+    const peInfo = parsePeHeader(headBuf);
+    if (peInfo) {
+      result.peInfo = peInfo;
+    }
     if ((ext === '.apk' || ext === '.aab') && headBytes[0] === 0x50 && headBytes[1] === 0x4b && file.size <= 25_000_000) {
       const fullBuf = await file.arrayBuffer();
       result.zipEntries = parseZipEntries(fullBuf);
     }
-    result.compatibilityNote =
-      '브라우저 샌드박스에서는 네이티브 기계어를 CPU에 직접 실행하지 않으며, 파일 헤더·내부 구조 분석과 호환 런타임 매핑을 제공합니다.';
+    result.compatibilityNote = peInfo
+      ? '브라우저에서는 네이티브 Windows .exe를 직접 실행할 수 없습니다. 아래 버튼으로 Windows 샌드박스(.wsb) 설정 파일을 받아 실제 격리 Windows 안에서 용량 0B로 실행해 보세요.'
+      : '브라우저 샌드박스에서는 네이티브 기계어를 CPU에 직접 실행하지 않으며, 파일 헤더·내부 구조 분석과 호환 런타임 매핑을 제공합니다.';
   } else {
     result.compatibilityNote =
       '모든 알 수 없는 형식도 거부하지 않고 매직 바이트·헥스 덤프 뷰어로 안전하게 열람할 수 있습니다.';

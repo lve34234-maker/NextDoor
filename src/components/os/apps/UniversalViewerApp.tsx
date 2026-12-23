@@ -1,7 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Upload, FileText, FolderArchive, TerminalSquare, Save } from 'lucide-react';
+import { Upload, FileText, FolderArchive, TerminalSquare, Save, Download } from 'lucide-react';
 import { FileInspectionResult, inspectRealFile } from '../../../utils/fileInspector';
 import { formatBytes } from '../../../data/defaults';
+import { DEFAULT_WSB_OPTIONS, buildWindowsSandboxWsb, triggerFileDownload } from '../../../utils/portableBuilder';
 
 interface UniversalViewerAppProps {
   initialItem?: FileInspectionResult;
@@ -270,6 +271,57 @@ export const UniversalViewerApp: React.FC<UniversalViewerAppProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {item.peInfo && (
+                  <div className={`rounded-lg border p-4 ${borderCls} ${dark ? 'bg-[#111A2B]' : 'bg-[#F0F5FF]'}`}>
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                        Windows PE 실행 파일 분석 ({item.peInfo.isDll ? 'DLL 라이브러리' : 'EXE 실행 파일'})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const safeName = item.name.replace(/[^a-zA-Z0-9가-힣-_]/g, '_') || 'NextDoor';
+                          const wsb = buildWindowsSandboxWsb(
+                            {
+                              pcName: safeName,
+                              memoryGb: 8,
+                              storageGb: 32,
+                              storageMode: 'ram-only',
+                              theme: dark ? 'dark' : 'light',
+                              wallpaperId: dark ? 'monolith-dark' : 'glass-light',
+                              runtimes: { windows: true, linux: true, android: true, macos: true, web: true },
+                            },
+                            DEFAULT_WSB_OPTIONS
+                          );
+                          triggerFileDownload(`${safeName}-Sandbox.wsb`, wsb, 'application/xml');
+                        }}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[#1D4ED8] px-3 text-[11px] font-medium text-white whitespace-nowrap hover:bg-[#1E40AF]"
+                      >
+                        <Download className="h-3 w-3" />
+                        실제 격리 실행용 .wsb 받기
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 text-[11px] sm:grid-cols-4">
+                      <div>
+                        <div className={mutedCls}>아키텍처</div>
+                        <div className="mt-0.5 font-mono font-medium">{item.peInfo.architecture}</div>
+                      </div>
+                      <div>
+                        <div className={mutedCls}>포맷 / 서브시스템</div>
+                        <div className="mt-0.5 font-medium">{item.peInfo.peFormat} · {item.peInfo.subsystem}</div>
+                      </div>
+                      <div>
+                        <div className={mutedCls}>섹션 수</div>
+                        <div className="mt-0.5 font-mono tabular-nums">{item.peInfo.sectionCount}개</div>
+                      </div>
+                      <div>
+                        <div className={mutedCls}>빌드 날짜</div>
+                        <div className="mt-0.5 font-mono tabular-nums">{item.peInfo.compiledAt}</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {item.zipEntries && item.zipEntries.length > 0 && (
                   <div className={`flex flex-1 flex-col overflow-hidden rounded-lg border ${borderCls}`}>
