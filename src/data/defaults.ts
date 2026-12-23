@@ -4,12 +4,16 @@ import {
   RuntimeAdapterInfo,
   VFileNode,
 } from '../types/nextdoor';
+import heroLaptopImg from '../assets/images/nextdoor_hero_laptop_1798015347308.jpg';
+import wallpaperLightImg from '../assets/images/nextdoor_wallpaper_light_1798015347152.jpg';
+import wallpaperDarkImg from '../assets/images/nextdoor_wallpaper_dark_1798015350177.jpg';
+import containerCubeImg from '../assets/images/nextdoor_container_cube_1798015349671.jpg';
 
 export const ASSETS = {
-  heroLaptop: '/src/assets/images/nextdoor_hero_laptop_1798015347308.jpg',
-  wallpaperLight: '/src/assets/images/nextdoor_wallpaper_light_1798015347152.jpg',
-  wallpaperDark: '/src/assets/images/nextdoor_wallpaper_dark_1798015350177.jpg',
-  containerCube: '/src/assets/images/nextdoor_container_cube_1798015349671.jpg',
+  heroLaptop: heroLaptopImg,
+  wallpaperLight: wallpaperLightImg,
+  wallpaperDark: wallpaperDarkImg,
+  containerCube: containerCubeImg,
 } as const;
 
 export const WALLPAPERS = [
